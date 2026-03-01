@@ -103,7 +103,7 @@ $(output)/%.rc.o: $$(specific) $$(folder).rc $$(code)
 # https://lists.freedesktop.org/archives/pkg-config/2024-May/001122.html
 $(output)/%/pkg-config/Makefile: env/pkg-config/configure
 	@mkdir -p $(dir $@)
-	cd $(dir $@) && CFLAGS="-Wno-int-conversion" $(CURDIR)/$< --enable-static --prefix=$(CURDIR)/$(output)/$*/usr --with-internal-glib
+	cd $(dir $@) && CFLAGS="-std=gnu89 -Wno-int-conversion" $(CURDIR)/$< --enable-static --prefix=$(CURDIR)/$(output)/$*/usr --with-internal-glib
 
 $(output)/%/usr/bin/pkg-config: $(output)/%/pkg-config/Makefile
 	$(MAKE) -C $(dir $<) install
