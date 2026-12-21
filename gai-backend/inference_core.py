@@ -1,6 +1,7 @@
 from redis.asyncio import Redis
+import asyncio
 import json
-import requests
+import httpx
 import copy
 from typing import Dict, Any, Tuple, AsyncGenerator, Union, List
 from datetime import datetime
@@ -15,6 +16,7 @@ from inference_models import (
     ChatChoice,
     Message,
     Usage,
+    OrchidBilling,
     ModelInfo,
     OpenAIModel,
     OpenAIModelList,
@@ -38,6 +40,14 @@ from billing import StrictRedisBilling
 from inference_logging import configure_logging
 
 logger = configure_logging()
+
+# Upstream provider call timeouts. connect/read are per-operation (httpx resets
+# the read timer on each received chunk); WALL_CLOCK is a hard total deadline so a
+# trickling or wedged upstream can't hang a request indefinitely — the per-chunk
+# trap hit during the perf baseline. See perf-baseline/PROD-VITALS.md.
+BACKEND_CONNECT_TIMEOUT = 10.0
+BACKEND_READ_TIMEOUT = 90.0
+BACKEND_WALL_CLOCK = 120.0
 
 TOOL_TOKENS = {
     "claude-3.5-sonnet-20241022": {
@@ -64,6 +74,22 @@ class InferenceAPI:
         self.config_manager = ConfigManager(redis)
         self.billing = StrictRedisBilling(redis)
         self.mcp_session = None
+        self._http_client = None  # shared httpx.AsyncClient; lazily created
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """Shared keep-alive client so upstream calls reuse TLS/connections
+        (TTFT matters — see perf-baseline/BASELINE.md)."""
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(BACKEND_READ_TIMEOUT, connect=BACKEND_CONNECT_TIMEOUT),
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=100),
+            )
+        return self._http_client
+
+    async def aclose(self):
+        if self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def init(self):
         await self.billing.init()
@@ -463,7 +489,45 @@ class InferenceAPI:
             
         return count
 
-    def query_backend(self, endpoint_config: Dict[str, Any], model_config: Dict[str, Any], 
+    async def _finalize_billing(self, session_id: str, completion: ChatCompletion,
+                                model_config: Dict[str, Any], held_cost: float) -> ChatCompletion:
+        """Reconcile the pre-authorized hold against authoritative upstream usage
+        and surface the metered price to the client.
+
+        Tier-0: bill on the provider's reported `usage`, not the char/4 ceiling
+        that was pre-debited as a balance guard. The held ceiling is refunded
+        down to the real cost (or the shortfall collected on a long tool loop).
+
+        NOTE: thinking/cache tokens are not in the `Usage` model yet (Tier-0 #3).
+        When added, fold them into `actual_cost` here at their own rates — this
+        is the single place per-request cost is finalized.
+        """
+        pricing = model_config.get('pricing', {})
+        try:
+            input_price, output_price = self.get_token_prices(pricing)
+        except Exception as e:
+            # tools-only / non-token pricing has no input/output rates — can't
+            # meter authoritatively, so leave the hold as-is rather than crash.
+            logger.warning(f"Skipping usage reconciliation for session {session_id} "
+                           f"(no token pricing): {e}")
+            return completion
+
+        usage = completion.usage
+        actual_cost = self.calculate_cost(pricing, usage.prompt_tokens, usage.completion_tokens)
+        refunded = await self.billing.settle(session_id, held=held_cost, actual=actual_cost)
+        logger.info(
+            f"Settled session {session_id}: held={held_cost} actual={actual_cost} "
+            f"refunded={refunded} (in={usage.prompt_tokens} out={usage.completion_tokens})"
+        )
+        completion.orchid_billing = OrchidBilling(
+            cost=actual_cost,
+            input_price=input_price,
+            output_price=output_price,
+            pricing_type=pricing.get('type', 'unknown'),
+        )
+        return completion
+
+    async def query_backend(self, endpoint_config: Dict[str, Any], model_config: Dict[str, Any],
                      request: ChatCompletionRequest) -> ChatCompletion:
         try:
             # Check if we're in tools-only mode
@@ -539,32 +603,42 @@ class InferenceAPI:
             elif request.tools:
                 logger.warning("Request had tools but they were not included in backend request!")
             
-            response = requests.post(
-                endpoint_config['url'],
-                headers=headers,
-                json=data,
-                timeout=(10, 90)
-            )
-            
+            client = self._get_http_client()
+            try:
+                # Hard wall-clock deadline on top of httpx's per-operation timeouts:
+                # a trickling upstream resets the read timer, so wait_for is the
+                # real bound (perf-baseline/PROD-VITALS.md).
+                response = await asyncio.wait_for(
+                    client.post(endpoint_config['url'], headers=headers, json=data),
+                    timeout=BACKEND_WALL_CLOCK
+                )
+            except asyncio.TimeoutError:
+                logger.error(f"Backend request exceeded {BACKEND_WALL_CLOCK}s wall-clock deadline")
+                raise BackendServiceError("Provider request timed out")
+
             try:
                 response.raise_for_status()
-            except requests.exceptions.HTTPError as e:
+            except httpx.HTTPStatusError:
                 if response.status_code == 400:
-                    error_body = response.json()
+                    try:
+                        error_body = response.json()
+                    except Exception:
+                        error_body = {}
                     if 'error' in error_body and 'message' in error_body['error']:
                         raise BackendServiceError(error_body['error']['message'])
                 raise BackendServiceError("Provider request failed")
-            
+
             result = response.json()
-            
+
             return ModelAdapter.parse_response(
                 api_type=endpoint_config['api_type'],
                 response=result,
                 model=request.model,
                 request_id=request.request_id
             )
-                
-        except requests.exceptions.RequestException as e:
+
+        except httpx.RequestError as e:
+            logger.error(f"Backend request error: {e}")
             raise BackendServiceError()
 
     async def list_models(self) -> Dict[str, ModelInfo]:
@@ -1116,7 +1190,7 @@ class InferenceAPI:
                             logger.debug(f"Tool in request: {tool.function.name}")
                     
                     # Get initial completion which may include tool calls
-                    initial_completion = self.query_backend(endpoint_config, model_config, request)
+                    initial_completion = await self.query_backend(endpoint_config, model_config, request)
                     
                     # Check if this is a tool that was injected by the server 
                     # and should be handled server-side
@@ -1213,7 +1287,7 @@ class InferenceAPI:
                         while consecutive_errors < max_consecutive_errors:
                             try:
                                 # Get next completion with tool results
-                                next_completion = self.query_backend(endpoint_config, model_config, follow_up_request)
+                                next_completion = await self.query_backend(endpoint_config, model_config, follow_up_request)
                                 
                                 # Add costs
                                 total_prompt_tokens += next_completion.usage.prompt_tokens
@@ -1283,7 +1357,7 @@ class InferenceAPI:
                             ))
                             
                             # Get the final summary
-                            final_summary = self.query_backend(endpoint_config, model_config, follow_up_request)
+                            final_summary = await self.query_backend(endpoint_config, model_config, follow_up_request)
                             
                             # Add costs for the summary
                             total_prompt_tokens += final_summary.usage.prompt_tokens
@@ -1315,10 +1389,17 @@ class InferenceAPI:
                         final_completion.usage.completion_tokens = total_completion_tokens
                         final_completion.usage.total_tokens = total_prompt_tokens + total_completion_tokens
 
-                        return final_completion
-                    
-                    # If no tool calls, return the initial completion
-                    return initial_completion
+                        # Reconcile the held ceiling against the accumulated
+                        # authoritative usage across every backend call in the loop.
+                        return await self._finalize_billing(
+                            session_id, final_completion, model_config, max_cost
+                        )
+
+                    # If no tool calls, return the initial completion — bill on
+                    # the provider's reported usage, not the pre-debited ceiling.
+                    return await self._finalize_billing(
+                        session_id, initial_completion, model_config, max_cost
+                    )
                 
                 except Exception as e:
                     retry_count += 1
